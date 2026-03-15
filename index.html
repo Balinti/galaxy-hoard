@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Galaxy Hoard - Free HTML5 Game</title>
+  <meta name="description" content="Play Galaxy Hoard - Swipe to gather rare cosmic gems while the field zooms in and out to reveal hidden clusters.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0015">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Galaxy Hoard - Free HTML5 Game">
+  <meta property="og:description" content="Play Galaxy Hoard - Swipe to gather rare cosmic gems while the field zooms in and out to reveal hidden clusters.">
+  <meta property="og:url" content="https://balinti.github.io/galaxy-hoard/">
+  <meta property="og:image" content="https://balinti.github.io/galaxy-hoard/og.png">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Galaxy Hoard - Free HTML5 Game">
+  <meta name="twitter:description" content="Play Galaxy Hoard - Swipe to gather rare cosmic gems while the field zooms in and out to reveal hidden clusters.">
+  <meta name="twitter:image" content="https://balinti.github.io/galaxy-hoard/og.png">
+
+  <link rel="canonical" href="https://balinti.github.io/galaxy-hoard/">
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #000008;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: flex-start;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      overflow-x: hidden;
+      color: #ccc;
+    }
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      flex-shrink: 0;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      touch-action: none;
+      cursor: pointer;
+    }
+    #info {
+      max-width: 420px;
+      width: 100%;
+      padding: 16px 20px 24px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: #888;
+    }
+    #info h2 { font-size: 15px; color: #aaa; margin-bottom: 6px; }
+    #info p { margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="c"></canvas>
+</div>
+<section id="info">
+  <h2>Galaxy Hoard: Pulse Dive</h2>
+  <p>You pilot a tiny drone orbiting a black hole. <strong>Tap &amp; Hold</strong> to pulse-dive inward — rare gem arcs appear in the inner ring worth big points, but your heat meter rises fast. Release before heat fills or you're consumed!</p>
+  <p><strong>Controls:</strong> Tap / Hold to dive — Release to cruise. Space or Enter also works.</p>
+  <p>Collect stardust on the outer ring (+1 each). Complete full gem arcs while diving to build combo multipliers (×2 → ×4). Survive laser flares and debris as difficulty increases. Beat your high score!</p>
+</section>
+
+<script>
+(function() {
+'use strict';
+
+// ─── Utilities ───────────────────────────────────────────────────────────────
+const PI2 = Math.PI * 2;
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+const randInt = (lo, hi) => Math.floor(rand(lo, hi + 1));
+const hsl = (h, s, l, a = 1) => `hsla(${h|0},${s|0}%,${l|0}%,${a})`;
+
+// ─── Canvas Setup ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const LOGICAL_W = 420, LOGICAL_H = 700;
+let DPR = 1;
+
+function resizeCanvas() {
+  const wrap = document.getElementById('game-wrap');
+  const cssW = wrap.clientWidth;
+  const cssH = Math.round(cssW * LOGICAL_H / LOGICAL_W);
+  canvas.style.height = cssH + 'px';
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(cssW * DPR);
+  canvas.height = Math.round(cssH * DPR);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.scale(DPR * cssW / LOGICAL_W, DPR * cssH / LOGICAL_H);
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+const CX = LOGICAL_W / 2, CY = LOGICAL_H / 2 + 20;
+const OUTER_R = 210, INNER_R = 105;
+const HEAT_MAX = 100;
+const ORBIT_BASE_SPD = 0.012;
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let score = 0, best = +localStorage.getItem('ghBest') || 0;
+let hue = 200;
+let shakeAmt = 0, shakeDec = 0.88;
+let t = 0; // frame counter
+
+// Player
+let player = {};
+// Entities
+let stardust = [], gemArcs = [], hazards = [], lasers = [], signals = [], particles = [];
+// Mechanics
+let heat = 0, combo = 1, comboTimer = 0;
+let isDiving = false;
+let difficulty = 0;
+let zoomScale = 1, zoomTarget = 1;
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+let holding = false;
+
+function startHold() { if (state === 'playing') { holding = true; } }
+function endHold()   { if (state === 'playing') { holding = false; } }
+function tapAction() {
+  if (state === 'start') { startGame(); return; }
+  if (state === 'gameover') { startGame(); return; }
+}
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); if (state === 'playing') { holding = true; } else { tapAction(); } });
+canvas.addEventListener('pointerup',   e => { e.preventDefault(); endHold(); });
+canvas.addEventListener('pointercancel', () => endHold());
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    if (state === 'playing') { holding = true; } else { tapAction(); }
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); endHold(); }
+});
+
+// ─── Init / Start ─────────────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  score = 0; heat = 0; combo = 1; comboTimer = 0;
+  isDiving = false; holding = false;
+  difficulty = 0; t = 0;
+  hue = 200; shakeAmt = 0;
+  zoomScale = 1; zoomTarget = 1;
+
+  player = { angle: 0, r: OUTER_R, speed: ORBIT_BASE_SPD };
+
+  stardust = []; gemArcs = []; hazards = []; lasers = []; signals = []; particles = [];
+
+  for (let i = 0; i < 8; i++) spawnStardust();
+  for (let i = 0; i < 5; i++) spawnHazard();
+  for (let i = 0; i < 3; i++) spawnSignal();
+}
+
+// ─── Spawn helpers ────────────────────────────────────────────────────────────
+function spawnStardust() {
+  if (stardust.length >= 18) return;
+  const angle = rand(0, PI2);
+  const r = rand(OUTER_R - 28, OUTER_R + 28);
+  stardust.push({ angle, r, size: rand(3, 5.5), hue: rand(180, 280), collected: false, alpha: 1 });
+}
+
+function spawnGemArc(forced) {
+  if (gemArcs.length >= 4) return;
+  const startA = rand(0, PI2);
+  const span = rand(0.8, 1.6);
+  const gemCount = randInt(3, 7);
+  const gems = [];
+  for (let i = 0; i < gemCount; i++) {
+    gems.push({ a: startA + span * (i / (gemCount - 1)), collected: false });
+  }
+  gemArcs.push({
+    startA, span, gems,
+    r: rand(INNER_R - 20, INNER_R + 20),
+    hue: rand(0, 360),
+    life: 1,
+    arcComplete: false,
+    fullCollected: 0
+  });
+  // matching signal
+  spawnSignal(startA, span);
+}
+
+function spawnSignal(startA, span) {
+  if (signals.length >= 6) return;
+  if (startA === undefined) { startA = rand(0, PI2); span = rand(0.8, 1.6); }
+  signals.push({ startA, span, r: OUTER_R - 10, alpha: 0, phase: 0, life: 1 });
+}
+
+function spawnHazard() {
+  if (hazards.length >= 14) return;
+  const ring = Math.random() < 0.5 ? 'outer' : 'inner';
+  const angle = rand(0, PI2);
+  const r = ring === 'outer' ? rand(OUTER_R - 35, OUTER_R + 35) : rand(INNER_R - 30, INNER_R + 30);
+  hazards.push({ angle, r, size: rand(5, 9), speed: rand(0.004, 0.01) * (Math.random() < 0.5 ? 1 : -1), ring, alpha: 1 });
+}
+
+function spawnLaser() {
+  if (lasers.length >= 3) return;
+  const angle = rand(0, PI2);
+  lasers.push({ angle, life: 1, width: rand(2, 4), warmup: 0.6, hue: rand(0, 60) });
+}
+
+function spawnParticles(x, y, count, baseHue, speed = 2) {
+  for (let i = 0; i < count; i++) {
+    const a = rand(0, PI2);
+    const s = rand(0.5, speed);
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life: 1, size: rand(2, 5), hue: baseHue + rand(-30, 30), alpha: 1 });
+  }
+}
+
+// ─── Polar to Cartesian ───────────────────────────────────────────────────────
+function polar(angle, r) {
+  return { x: CX + Math.cos(angle) * r, y: CY + Math.sin(angle) * r };
+}
+
+// ─── Game Over ────────────────────────────────────────────────────────────────
+function triggerGameOver() {
+  state = 'gameover';
+  holding = false;
+  if (score > best) { best = score; localStorage.setItem('ghBest', best); }
+  shakeAmt = 14;
+  spawnParticles(CX, CY, 40, hue, 5);
+}
+
+// ─── Update ──────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+  t++;
+  hue = (hue + 0.15) % 360;
+  difficulty = clamp(t / 3600, 0, 1); // ramps over ~60s
+
+  const orbitSpeed = ORBIT_BASE_SPD * (1 + difficulty * 1.8);
+
+  // Diving / heat
+  isDiving = holding;
+  const targetR = isDiving ? INNER_R : OUTER_R;
+  player.r = lerp(player.r, targetR, 0.06);
+
+  if (isDiving) {
+    heat += dt * (30 + difficulty * 40);
+    zoomTarget = 1.22;
+  } else {
+    heat -= dt * 18;
+    zoomTarget = 1;
+  }
+  heat = clamp(heat, 0, HEAT_MAX);
+  zoomScale = lerp(zoomScale, zoomTarget, 0.07);
+
+  if (heat >= HEAT_MAX) { triggerGameOver(); return; }
+
+  // Combo timer
+  if (comboTimer > 0) { comboTimer -= dt; if (comboTimer <= 0) { combo = 1; } }
+
+  // Player orbit
+  player.angle += orbitSpeed;
+  const pPos = polar(player.angle, player.r);
+
+  // Spawn scheduling
+  if (t % 90 === 0) spawnStardust();
+  if (t % (180 - difficulty * 60 | 0) === 0) spawnHazard();
+  if (isDiving && t % 200 === 0) spawnGemArc(true);
+  if (!isDiving && gemArcs.length < 2 && t % 150 === 0) spawnGemArc(false);
+  if (difficulty > 0.35 && t % 300 === 0) spawnLaser();
+
+  // Stardust collection
+  stardust.forEach(s => {
+    s.angle += 0.001;
+    const sp = polar(s.angle, s.r);
+    const dx = pPos.x - sp.x, dy = pPos.y - sp.y;
+    if (!s.collected && Math.hypot(dx, dy) < 20) {
+      s.collected = true;
+      score += combo;
+      spawnParticles(sp.x, sp.y, 5, s.hue, 2);
+    }
+    if (s.collected) s.alpha -= 0.08;
+  });
+  stardust = stardust.filter(s => s.alpha > 0);
+
+  // Gem arc update
+  gemArcs.forEach(arc => {
+    let anyUncollected = false;
+    arc.gems.forEach(g => {
+      if (g.collected) return;
+      const gp = polar(g.a, arc.r);
+      const dx = pPos.x - gp.x, dy = pPos.y - gp.y;
+      if (Math.hypot(dx, dy) < 22 && isDiving) {
+        g.collected = true;
+        arc.fullCollected++;
+        score += 5 * combo;
+        spawnParticles(gp.x, gp.y, 8, arc.hue, 3);
+      } else {
+        anyUncollected = true;
+      }
+    });
+    if (!anyUncollected && !arc.arcComplete) {
+      arc.arcComplete = true;
+      combo = Math.min(combo + 1, 4);
+      comboTimer = 4;
+      spawnParticles(CX, CY, 20, arc.hue, 4);
+    }
+    arc.life -= dt * 0.08;
+  });
+  gemArcs = gemArcs.filter(a => a.life > 0);
+
+  // Signals
+  signals.forEach(s => {
+    s.phase += dt * 2.5;
+    s.alpha = 0.35 + 0.35 * Math.sin(s.phase);
+    s.life -= dt * 0.05;
+  });
+  signals = signals.filter(s => s.life > 0);
+
+  // Hazards
+  hazards.forEach(h => {
+    h.angle += h.speed;
+    const hp = polar(h.angle, h.r);
+    const dx = pPos.x - hp.x, dy = pPos.y - hp.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < h.size + 8) {
+      triggerGameOver(); return;
+    }
+    // near-miss bonus
+    if (isDiving && dist < h.size + 22 && dist > h.size + 10) {
+      score += 1;
+      shakeAmt = Math.max(shakeAmt, 2);
+    }
+  });
+
+  // Lasers
+  lasers.forEach(l => {
+    l.warmup = Math.min(l.warmup + dt * 0.4, 1);
+    if (l.warmup >= 1) l.life -= dt * 0.5;
+    // Check collision along laser line (radial from CX,CY at l.angle)
+    if (l.warmup >= 1 && l.life > 0.3) {
+      const angleToPlayer = Math.atan2(pPos.y - CY, pPos.x - CX);
+      const diff = Math.abs(((angleToPlayer - l.angle) % PI2 + PI2) % PI2);
+      if (diff < 0.12 || diff > PI2 - 0.12) {
+        if (player.r < OUTER_R + 25) { triggerGameOver(); return; }
+      }
+    }
+  });
+  lasers = lasers.filter(l => l.life > 0);
+
+  // Particles
+  particles.forEach(p => {
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.94; p.vy *= 0.94;
+    p.life -= dt * 0.9;
+    p.alpha = p.life;
+  });
+  particles = particles.filter(p => p.life > 0);
+
+  // Screen shake decay
+  if (shakeAmt > 0.1) shakeAmt *= shakeDec; else shakeAmt = 0;
+}
+
+// ─── Draw ─────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+  // Background gradient
+  const bg = ctx.createRadialGradient(CX, CY, 0, CX, CY, 320);
+  bg.addColorStop(0, hsl(hue, 60, 8));
+  bg.addColorStop(1, '#000008');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+  // Stars (static decorative)
+  ctx.save();
+  for (let i = 0; i < 80; i++) {
+    const sx = (((i * 137.5) % 420));
+    const sy = (((i * 97.3) % 700));
+    const sa = 0.3 + 0.7 * ((i * 0.17) % 1);
+    ctx.fillStyle = `rgba(255,255,255,${sa * 0.5})`;
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+  ctx.restore();
+
+  // Apply shake
+  const sx = shakeAmt ? rand(-shakeAmt, shakeAmt) : 0;
+  const sy = shakeAmt ? rand(-shakeAmt, shakeAmt) : 0;
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Apply zoom (centered on black hole)
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.scale(zoomScale, zoomScale);
+  ctx.translate(-CX, -CY);
+
+  // Black hole
+  const bhGrad = ctx.createRadialGradient(CX, CY, 0, CX, CY, 48);
+  bhGrad.addColorStop(0, '#000');
+  bhGrad.addColorStop(0.5, hsl(hue, 80, 6));
+  bhGrad.addColorStop(1, hsl(hue + 40, 70, 15, 0));
+  ctx.beginPath();
+  ctx.arc(CX, CY, 48, 0, PI2);
+  ctx.fillStyle = bhGrad;
+  ctx.fill();
+
+  // Accretion disk glow
+  ctx.save();
+  ctx.globalAlpha = 0.18 + 0.08 * Math.sin(t * 0.04);
+  const diskGrad = ctx.createRadialGradient(CX, CY, 44, CX, CY, 70);
+  diskGrad.addColorStop(0, hsl(hue + 30, 100, 60));
+  diskGrad.addColorStop(1, 'transparent');
+  ctx.beginPath();
+  ctx.arc(CX, CY, 70, 0, PI2);
+  ctx.fillStyle = diskGrad;
+  ctx.fill();
+  ctx.restore();
+
+  // Orbit rings
+  function drawRing(r, alpha, dashed) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = hsl(hue, 50, 55);
+    ctx.lineWidth = 1;
+    if (dashed) ctx.setLineDash([6, 10]);
+    ctx.beginPath();
+    ctx.arc(CX, CY, r, 0, PI2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+  drawRing(OUTER_R, 0.18, false);
+  drawRing(INNER_R, 0.22, true);
+
+  // Signals (hint arcs for gem arcs)
+  signals.forEach(sig => {
+    ctx.save();
+    ctx.globalAlpha = sig.alpha * sig.life;
+    ctx.strokeStyle = hsl(hue + 60, 80, 70);
+    ctx.lineWidth = 3;
+    ctx.shadowColor = hsl(hue + 60, 100, 80);
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(CX, CY, OUTER_R - 14, sig.startA, sig.startA + sig.span);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // Stardust
+  stardust.forEach(s => {
+    const sp = polar(s.angle, s.r);
+    ctx.save();
+    ctx.globalAlpha = s.alpha;
+    ctx.fillStyle = hsl(s.hue, 80, 70);
+    ctx.shadowColor = hsl(s.hue, 100, 80);
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, s.size, 0, PI2);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // Gem arcs
+  gemArcs.forEach(arc => {
+    ctx.save();
+    ctx.globalAlpha = arc.life;
+    // arc path hint
+    ctx.strokeStyle = hsl(arc.hue, 70, 55, 0.3);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(CX, CY, arc.r, arc.startA, arc.startA + arc.span);
+    ctx.stroke();
+
+    arc.gems.forEach(g => {
+      if (g.collected) return;
+      const gp = polar(g.a, arc.r);
+      ctx.fillStyle = hsl(arc.hue, 100, 70);
+      ctx.shadowColor = hsl(arc.hue, 100, 80);
+      ctx.shadowBlur = 12;
+      // Diamond shape
+      ctx.save();
+      ctx.translate(gp.x, gp.y);
+      ctx.rotate(Math.PI / 4 + t * 0.04);
+      ctx.fillRect(-5, -5, 10, 10);
+      ctx.restore();
+    });
+    ctx.restore();
+  });
+
+  // Hazards (debris)
+  hazards.forEach(h => {
+    const hp = polar(h.angle, h.r);
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = hsl(hue + 180, 40, 50);
+    ctx.shadowColor = hsl(hue + 180, 60, 60);
+    ctx.shadowBlur = 4;
+    ctx.save();
+    ctx.translate(hp.x, hp.y);
+    ctx.rotate(h.angle * 3);
+    ctx.fillRect(-h.size / 2, -h.size / 2, h.size, h.size);
+    ctx.restore();
+    ctx.restore();
+  });
+
+  // Lasers
+  lasers.forEach(l => {
+    const progress = l.warmup;
+    const alpha = progress < 1 ? progress * 0.5 : l.life * 0.9;
+    const lw = progress < 1 ? 1 : l.width * 2;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = progress < 1 ? hsl(l.hue, 60, 70) : hsl(l.hue, 100, 80);
+    ctx.lineWidth = lw;
+    ctx.shadowColor = hsl(l.hue, 100, 80);
+    ctx.shadowBlur = progress < 1 ? 4 : 14;
+    ctx.beginPath();
+    const laserLen = OUTER_R + 50;
+    ctx.moveTo(CX + Math.cos(l.angle) * 50, CY + Math.sin(l.angle) * 50);
+    ctx.lineTo(CX + Math.cos(l.angle) * laserLen, CY + Math.sin(l.angle) * laserLen);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // Particles
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = p.alpha;
+    ctx.fillStyle = hsl(p.hue, 90, 70);
+    ctx.shadowColor = hsl(p.hue, 100, 80);
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, PI2);
+    ctx.fill();
+    ctx.restore();
+  });
+
+  // Player drone
+  const pPos = polar(player.angle, player.r);
+  ctx.save();
+  ctx.translate(pPos.x, pPos.y);
+  ctx.rotate(player.angle + Math.PI / 2);
+  // Body
+  ctx.fillStyle = hsl(hue, 80, 75);
+  ctx.shadowColor = hsl(hue, 100, 85);
+  ctx.shadowBlur = 12;
+  ctx.beginPath();
+  ctx.moveTo(0, -9);
+  ctx.lineTo(6, 6);
+  ctx.lineTo(0, 3);
+  ctx.lineTo(-6, 6);
+  ctx.closePath();
+  ctx.fill();
+  // Wings glow
+  if (isDiving) {
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = hsl(hue + 40, 100, 80);
+    ctx.shadowBlur = 20;
+    ctx.beginPath();
+    ctx.arc(0, 0, 10, 0, PI2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  ctx.restore(); // zoom
+
+  // ─── HUD ─────────────────────────────────────────────────────────────────
+  // Heat bar
+  const heatBarW = 160, heatBarH = 8;
+  const heatX = CX - heatBarW / 2, heatY = LOGICAL_H - 60;
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.beginPath();
+  ctx.roundRect(heatX - 2, heatY - 2, heatBarW + 4, heatBarH + 4, 5);
+  ctx.fill();
+
+  const heatRatio = heat / HEAT_MAX;
+  const heatHue = lerp(60, 0, heatRatio);
+  const heatGrad = ctx.createLinearGradient(heatX, 0, heatX + heatBarW, 0);
+  heatGrad.addColorStop(0, hsl(heatHue, 100, 50));
+  heatGrad.addColorStop(1, hsl(0, 100, 60));
+  ctx.fillStyle = heatGrad;
+  ctx.beginPath();
+  ctx.roundRect(heatX, heatY, heatBarW * heatRatio, heatBarH, 4);
+  ctx.fill();
+  if (heatRatio > 0.7) {
+    ctx.globalAlpha = 0.4 + 0.4 * Math.sin(t * 0.3);
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.roundRect(heatX, heatY, heatBarW * heatRatio, heatBarH, 4);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '10px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText('HEAT', CX, heatY + heatBarH + 13);
+
+  // Score
+  ctx.font = 'bold 28px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#fff';
+  ctx.shadowColor = hsl(hue, 80, 70);
+  ctx.shadowBlur = 8;
+  ctx.fillText(score, CX, 52);
+  ctx.shadowBlur = 0;
+
+  // Best
+  ctx.font = '11px system-ui';
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.fillText('BEST ' + best, CX, 68);
+
+  // Combo
+  if (combo > 1) {
+    ctx.font = `bold ${16 + combo * 3}px system-ui`;
+    ctx.fillStyle = hsl(hue + 60, 100, 70);
+    ctx.shadowColor = hsl(hue + 60, 100, 80);
+    ctx.shadowBlur = 10;
+    ctx.fillText('×' + combo, CX + 70, 55);
+    ctx.shadowBlur = 0;
+  }
+
+  // Dive indicator
+  if (isDiving) {
+    ctx.font = 'bold 11px system-ui';
+    ctx.fillStyle = hsl(hue, 90, 80);
+    ctx.textAlign = 'left';
+    ctx.fillText('▼ DIVE', 20, LOGICAL_H - 55);
+    ctx.textAlign = 'center';
+  }
+
+  ctx.restore(); // shake
+
+  // ─── Screens ─────────────────────────────────────────────────────────────
+  if (state === 'start') drawStartScreen();
+  if (state === 'gameover') drawGameOverScreen();
+}
+
+function drawStartScreen() {
+  ctx.fillStyle = 'rgba(0,0,8,0.78)';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+  ctx.textAlign = 'center';
+
+  // Animated pulse ring
+  const pr = 80 + 18 * Math.sin(t * 0.05);
+  ctx.save();
+  ctx.globalAlpha = 0.22;
+  ctx.strokeStyle = hsl(hue, 80, 70);
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(CX, CY - 40, pr, 0, PI2);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = hsl(hue, 80, 75);
+  ctx.font = 'bold 38px system-ui';
+  ctx.shadowColor = hsl(hue, 100, 80);
+  ctx.shadowBlur = 18;
+  ctx.fillText('GALAXY', CX, CY - 70);
+  ctx.fillText('HOARD', CX, CY - 28);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  ctx.font = '13px system-ui';
+  ctx.fillText('PULSE DIVE', CX, CY + 4);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.font = '14px system-ui';
+  ctx.fillText('Tap & Hold to dive for gems', CX, CY + 50);
+  ctx.fillText('Release before heat fills!', CX, CY + 70);
+
+  const pulse = 0.7 + 0.3 * Math.sin(t * 0.08);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 16px system-ui';
+  ctx.fillText('TAP TO START', CX, CY + 120);
+  ctx.globalAlpha = 1;
+}
+
+function drawGameOverScreen() {
+  ctx.fillStyle = 'rgba(0,0,8,0.82)';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+  ctx.textAlign = 'center';
+
+  ctx.fillStyle = hsl(0, 80, 65);
+  ctx.font = 'bold 30px system-ui';
+  ctx.shadowColor = '#f00';
+  ctx.shadowBlur = 14;
+  ctx.fillText('CONSUMED', CX, CY - 60);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 48px system-ui';
+  ctx.shadowColor = hsl(hue, 80, 70);
+  ctx.shadowBlur = 10;
+  ctx.fillText(score, CX, CY);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.font = '14px system-ui';
+  ctx.fillText('BEST: ' + best, CX, CY + 28);
+
+  if (score >= best && score > 0) {
+    ctx.fillStyle = hsl(50, 100, 70);
+    ctx.font = 'bold 14px system-ui';
+    ctx.shadowColor = hsl(50, 100, 80);
+    ctx.shadowBlur = 8;
+    ctx.fillText('★ NEW BEST!', CX, CY + 52);
+    ctx.shadowBlur = 0;
+  }
+
+  const pulse = 0.7 + 0.3 * Math.sin(t * 0.08);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 16px system-ui';
+  ctx.fillText('TAP TO RETRY', CX, CY + 95);
+  ctx.globalAlpha = 1;
+}
+
+// ─── Loop ─────────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  if (state === 'start') { t++; hue = (hue + 0.1) % 360; }
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(loop); });
+
+})();
+</script>
+</body>
+</html>
